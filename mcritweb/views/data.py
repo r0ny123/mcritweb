@@ -4,6 +4,7 @@ import os
 import re
 import types
 import uuid
+from datetime import datetime
 from urllib.parse import quote, urlencode
 
 from flask import Blueprint, Response, current_app, flash, json, redirect, render_template, request, send_from_directory, session, url_for
@@ -18,6 +19,7 @@ from mcrit.storage.UniqueBlocksResult import UniqueBlocksResult, wrap_string
 from smda.common.SmdaReport import SmdaReport
 from werkzeug.exceptions import NotFound
 
+from mcritweb.backend_errors import require_result, with_server_errors
 from mcritweb.db import UserColumnSettings, UserFilters, get_query_filename, utc_now
 from mcritweb.views.analyze import query as analyze_query
 from mcritweb.views.authentication import contributor_required, visitor_required
@@ -28,12 +30,15 @@ from mcritweb.views.MatchReportRenderer import MatchReportRenderer, count_diagra
 from mcritweb.views.memo import app_memo
 from mcritweb.views.pagination import Pagination
 from mcritweb.views.params import (
+    parse_base_addr_form_param,
+    parse_bitness_form_param,
     parse_checkbox_query_param,
     parse_choice_query_param,
     parse_integer_list_query_param,
     parse_integer_query_param,
     parse_str_query_param,
     parseBaseAddrAndBitnessFromFilename,
+    parseIsDumpFromFilename,
 )
 from mcritweb.views.ScoreColorProvider import ScoreColorProvider
 from mcritweb.views.utility import (
@@ -51,12 +56,13 @@ bp = Blueprint('data', __name__, url_prefix='/data')
 # Helper functions
 ################################################################
 
-#: A job id as the backend hands it out: a mongo ObjectId (24 hex) or, on a local
-#: queue, a uuid4. A cached report is named after its job id, and the id arrives
-#: straight from the URL - so keep it to characters that cannot leave the cache
-#: directory (no os.sep, no ".."), and to a length a filename can hold. `\Z`, not `$`,
-#: which also matches before a trailing newline - the convention master's own
-#: JOB_ID_PATTERN states for the download route.
+#: A job id as the backend hands it out: a mongo ObjectId (24 hex), which a local
+#: queue mints too since mcrit 1.14 - before that it was a uuid4, and pyproject.toml still
+#: allows those releases. A cached report is named after its job id, and the id
+#: arrives straight from the URL - so keep it to characters that cannot leave the
+#: cache directory (no os.sep, no ".."), and to a length a filename can hold. `\Z`,
+#: not `$`, which also matches before a trailing newline - the convention master's
+#: own JOB_ID_PATTERN states for the download route.
 JOB_ID_RE = re.compile(r"^[0-9A-Za-z_-]{1,64}\Z")
 
 
@@ -72,9 +78,10 @@ def is_cacheable_job_id(job_id):
 #: The diagram filenames create_match_diagram writes and the four result templates
 #: ask for: "<job_id>.png", or "<job_id>-famid_7.png" / "-samid_7" / "-funid_7".
 #: The job id is lazy so that the optional filter suffix is preferred over letting
-#: the id swallow it - a uuid4 job id contains dashes, so a greedy id would read
-#: "<uuid>-famid_7.png" as one long unfiltered id. Query reports number their
-#: functions negatively, hence the optional sign.
+#: the id swallow it - a uuid4 job id, which a local queue issued before mcrit 1.14,
+#: contains dashes, so a greedy id would read "<uuid>-famid_7.png" as one long
+#: unfiltered id. Query reports number their functions negatively, hence the
+#: optional sign.
 #: The filter id is exactly how str(int) spells it, because the whole point of
 #: recognising the name is to render the file that was asked for: "0001" and "-0"
 #: would be rendered as "-famid_1" and "-funid_0", leaving the requested name still
@@ -101,8 +108,8 @@ def quote_backend_query_value(value):
     "100%" stays "100%", "%41" stays "%41", "C++_sample.exe" keeps its plusses.
 
     Correct only while the client concatenates rather than passing `params=` to
-    requests, which would encode these a second time. `setup.py` has no ceiling on
-    mcrit, so tests/testSubmitMetadata.py asserts the concatenation is still there.
+    requests, which would encode these a second time. `pyproject.toml` has no ceiling
+    on mcrit, so tests/testSubmitMetadata.py asserts the concatenation is still there.
 
     Used for `addBinarySample`'s three text fields. `getQueueData` and
     `deleteQueueData` build their query strings the same way and are reached with
@@ -182,7 +189,8 @@ def load_cached_result(app, job_id):
     cache_path = os.sep.join([app.instance_path, "cache", "results"])
     suffix = f"-{job_id}.json"
     # the length test is what keeps a *partial* id from matching on a dash boundary,
-    # which "endswith" alone would allow for the uuid4 ids a local queue hands out
+    # which "endswith" alone would allow for the uuid4 ids a local queue handed out
+    # before mcrit 1.14
     expected_length = CACHE_TIMESTAMP_LENGTH + len(suffix)
     cached = [name for name in os.listdir(cache_path) if len(name) == expected_length and name.endswith(suffix)]
     # the timestamp prefix is fixed-width, so lexical order is chronological order
@@ -397,6 +405,11 @@ def render_missing_match_diagram(app, filename_match):
 def diagram_file(filename):
     cache_path = os.sep.join([current_app.instance_path, "cache", "diagrams"])
     filename_match = DIAGRAM_FILENAME_RE.match(filename)
+    if filename_match is not None:
+        # the job id the way the backend mints it, as for the result pages (see
+        # JOB_ID_PATTERN) - or every casing of one id is a render and a file of its own
+        filename = filename.lower()
+        filename_match = DIAGRAM_FILENAME_RE.match(filename)
     # only a name this route itself could have produced is worth rendering; anything
     # else - including a diagram cached under a name we no longer generate - is left
     # to send_from_directory, which serves it if it is there and 404s if it is not
@@ -648,8 +661,8 @@ def specific_export(type, item_id):
 @mcrit_server_required
 def match_functions(function_id_a, function_id_b):
     client = get_client()
-    # the backend checks both ids itself; None is an unknown id (or a failed request)
-    match_info = client.getMatchFunctionVs(function_id_a, function_id_b)
+    # the backend checks both ids itself; None is an unknown id, a failure raises
+    match_info = with_server_errors(client).getMatchFunctionVs(function_id_a, function_id_b)
     if match_info is not None:
         function_entry = FunctionEntry.fromDict(match_info["function_entry_a"])
         pichash_matches_a = client.getMatchesForPicHash(function_entry.pichash, summary=True)
@@ -658,8 +671,8 @@ def match_functions(function_id_a, function_id_b):
         sample_entry_b = SampleEntry.fromDict(match_info["sample_entry_b"])
         pichash_matches_b = client.getMatchesForPicHash(other_function_entry.pichash, summary=True)
         matched_function_entry = MatchedFunctionEntry(match_info["match_entry"]["fid"], match_info["match_entry"]["num_bytes"], match_info["match_entry"]["offset"], match_info["match_entry"]["matches"])
-        # the entries in match_info carry their xcfg, so the diff need not fetch them again
-        function_diff = get_function_diff(function_id_a, function_id_b, function_entry, other_function_entry)
+        # the graphs' block colours and matches are not on the page: its viewer fetches
+        # them from match_functions_diff once the graphs are wanted
         return render_template(
             "result_compare_function_vs.html",
             entry_a=function_entry,
@@ -669,13 +682,33 @@ def match_functions(function_id_a, function_id_b):
             pichash_matches_a=pichash_matches_a,
             pichash_matches_b=pichash_matches_b,
             match_result=matched_function_entry,
-            # the template serialises these with |tojson, which escapes for a script
-            # context - pre-serialising here would hand it a string to re-encode
-            node_colors=function_diff["node_colors"],
-            node_matches=function_diff["node_matches"],
         )
     flash("One of the function_ids is not valid.", category='error')
     return render_template("index.html")
+
+
+@bp.route('/matches/function/<int(signed=True):function_id_a>/<int(signed=True):function_id_b>/diff')
+@visitor_required
+@mcrit_server_required
+def match_functions_diff(function_id_a, function_id_b):
+    """The comparison's block colours and matches, for the graph viewer of the page above.
+
+    They were part of the page, as JSON in a script, one entry per block and per match, so
+    they grew with the two functions. Only the viewer reads them, and it starts once the
+    graphs are wanted. Memoized with the comparison (get_function_diff); a function without
+    its disassembly answers empty maps.
+
+    The page was rendered from both functions, so a function the backend does not give
+    back here is one it failed to answer for, or one deleted since. That is a 404, which the
+    viewer reports, rather than empty maps, which it would draw as uncoloured graphs.
+    """
+    client = get_client()
+    function_entry = client.getFunctionById(function_id_a, with_xcfg=True)
+    other_function_entry = client.getFunctionById(function_id_b, with_xcfg=True)
+    if function_entry is None or other_function_entry is None:
+        return {"error": "One of the function_ids is not valid."}, 404
+    diff = get_function_diff(function_id_a, function_id_b, function_entry, other_function_entry)
+    return {"node_colors": diff["node_colors"], "node_matches": diff["node_matches"]}
 
 ################################################################
 # Result presentation
@@ -686,7 +719,13 @@ def match_functions(function_id_a, function_id_b):
 # download puts it: a cache filename match, a path handed to send_from_directory,
 # and a filename in the Content-Disposition header. Matched with fullmatch rather
 # than `$`, which would also accept a trailing newline - and a newline is exactly
-# what splits a response header in two.
+# what splits a response header in two. Every route that hands a job id from the
+# request to getJobData, getResultForJob or deleteJob checks it too: the backend
+# client puts it into its request path unquoted, where ".." resolves to the
+# backend's root and its answer was read as a job. Upper case passes, and is then
+# lower-cased: the backend mints str(ObjectId), which is lower-case hex, and takes
+# either, but a cached report is named with the id it answers with - so an
+# upper-case URL missed the cache on every visit and wrote another copy.
 JOB_ID_PATTERN = re.compile(r"[0-9a-fA-F]+")
 
 
@@ -699,7 +738,8 @@ def download_result(job_id):
     client = get_client()
     job_info = None
     if JOB_ID_PATTERN.fullmatch(job_id):
-        job_info = client.getJobData(job_id)
+        job_id = job_id.lower()
+        job_info = with_server_errors(client).getJobData(job_id)
     if job_info is None:
         return render_template("result_invalid.html", job_id=job_id)
     cached_filename = find_cached_result_filename(current_app, job_id)
@@ -746,10 +786,13 @@ def download_result(job_id):
 @mcrit_server_required
 # TODO:  refactor, simplify
 def result(job_id):
+    if not JOB_ID_PATTERN.fullmatch(job_id):
+        return render_template("result_invalid.html", job_id=job_id)
+    job_id = job_id.lower()
     client = get_client()
     # check if we have the respective report already locally cached
     result_json = load_cached_result(current_app, job_id)
-    job_info = client.getJobData(job_id)
+    job_info = with_server_errors(client).getJobData(job_id)
     # kept separate from result_json because the tail of this view needs to tell an
     # empty report ({}) from one that could not be fetched (None), and truthiness
     # cannot. load_cached_result answers {} on a miss, and cache_result only ever
@@ -758,7 +801,7 @@ def result(job_id):
     if not result_json:
         # otherwise obtain result report from remote
         result_json = fetched = client.getResultForJob(job_id)
-        if result_json:
+        if result_json and job_info is not None:
             cache_result(current_app, job_info, result_json)
     if result_json:
         # TODO validation - only parse to matching_result if this data type is appropriate 
@@ -853,7 +896,7 @@ def result(job_id):
         # it ran to completion and the report it produced is empty. That is a result
         return render_template("result_empty.html", job_id=job_id)
     # if we are not done processing, list job data
-    return render_template("job_in_progress.html", job_info=job_info)
+    return render_job_in_progress(client, job_info)
 
 #: `UniqueBlocksResult.generateYaraRule`'s own defaults, restated so the page can offer
 #: them as a form. These are not job parameters - the backend stores blocks and
@@ -1013,6 +1056,11 @@ def result_unique_blocks(job_info, blocks_result: dict):
     # memoized cover would depend on which of the two happened to compute it (issue #184)
     blocks_result["unique_blocks"] = dict(sorted(blocks_result["unique_blocks"].items()))
     sample_versions = get_sample_versions(family_entry, [entry["sample_id"] for entry in blocks_statistics["by_sample_id"].values()])
+    # the families the requested samples are listed under. For a job without a family,
+    # get_sample_versions has just fetched these entries for the report's samples, which
+    # are the requested ones, so this asks the backend nothing more; a family job lists
+    # its family instead
+    samples_by_id = get_sample_entries(sample_ids) if family_entry is None else {}
     yara_params = parse_yara_rule_params(request)
     yara_rule, yara_cover = build_yara_rule(job_info.job_id, blocks_result, yara_params)
     # only what the caller actually changed, so the forms can carry the rule parameters
@@ -1062,7 +1110,7 @@ def result_unique_blocks(job_info, blocks_result: dict):
                 paginated_blocks.append(paginated_block)
             index += 1
     # TODO pass the new result objects as single arguments and then render them in page tabs on the template
-    return render_template("result_unique_blocks.html", job_info=job_info, family_entry=family_entry, sample_id=sample_id, sample_ids=sample_ids, yara_rule=yara_rule, yara_cover=yara_cover, yara_params=yara_params, yara_query=yara_query, statistics=blocks_statistics, sample_versions=sample_versions, results=paginated_blocks, blkp=block_pagination, active_tab=active_tab)
+    return render_template("result_unique_blocks.html", job_info=job_info, family_entry=family_entry, sample_id=sample_id, sample_ids=sample_ids, yara_rule=yara_rule, yara_cover=yara_cover, yara_params=yara_params, yara_query=yara_query, statistics=blocks_statistics, sample_versions=sample_versions, samples_by_id=samples_by_id, results=paginated_blocks, blkp=block_pagination, active_tab=active_tab)
 
 #: Shown when a stored result names something the backend can no longer resolve. The
 #: cross-compare path has said this about samples for a long time; issue #96 is the
@@ -1448,14 +1496,17 @@ LINKHUNTABLE_METHODS = (
 @mcrit_server_required
 # TODO:  refactor, simplify
 def linkhunt(job_id):
+    if not JOB_ID_PATTERN.fullmatch(job_id):
+        return render_template("result_invalid.html", job_id=job_id)
+    job_id = job_id.lower()
     client = get_client()
     # check if we have the respective report already locally cached
     result_json = load_cached_result(current_app, job_id)
-    job_info = client.getJobData(job_id)
+    job_info = with_server_errors(client).getJobData(job_id)
     if not result_json:
         # otherwise obtain result report from remote
             result_json = client.getResultForJob(job_id)
-            if result_json:
+            if result_json and job_info is not None:
                 cache_result(current_app, job_info, result_json)
     if job_info is None:
         # nothing in the queue under this id. A result without a job would be the same
@@ -1488,7 +1539,7 @@ def linkhunt(job_id):
             return render_template("result_empty.html", job_id=job_id)
         return render_template("result_incompatible.html", job_id=job_id)
     # genuinely still working
-    return render_template("job_in_progress.html", job_info=job_info)
+    return render_job_in_progress(client, job_info)
 
 def linkhunt_for_sample_or_query(job_info, matching_result: MatchingResult):
     name_query_sample(job_info, matching_result)
@@ -1567,7 +1618,9 @@ def linkhunt_for_sample_or_query(job_info, matching_result: MatchingResult):
     cluster_key = (job_info.job_id,) + tuple((tuple(sorted(set(arg))) or None) if isinstance(arg, list) else arg for arg in link_hunt_args)
 
     def cluster_link_hunt_result():
-        function_entries = client.getFunctionsBySampleId(matching_result.reference_sample_entry.sample_id)
+        function_entries = require_result(
+            with_server_errors(client).getFunctionsBySampleId(matching_result.reference_sample_entry.sample_id),
+            "the functions of the reference sample")
         # TODO: probably need to paginate them as well
         link_clusters = matching_result.clusterLinkHuntResult(function_entries, link_hunt_result)
         return sorted([cluster for cluster in link_clusters if len(cluster["links"]) > 1], key=lambda x: x["score"], reverse=True)
@@ -1586,6 +1639,125 @@ def linkhunt_for_sample_or_query(job_info, matching_result: MatchingResult):
 ################################################################
 # Listing Job information
 ################################################################
+
+# Job.duration is finished_at - started_at of a single job. A job that waits on
+# dependencies - a cross compare waits on one child per sample - does not start until
+# the last child is done, so its own duration covers only the assembly of the result
+# and reads as ~0 however long the matching took (issue #46). created_at ->
+# finished_at brackets the children too, and both are already on the job document, so
+# it costs no additional backend call. Until the job finishes, the far end of that
+# span is the latest time the backend wrote on the job or its dependencies, see
+# `latest_job_timestamp`.
+JOB_TIMESTAMP_FMT = "%Y-%m-%d-%H:%M:%S"
+#: The timestamps the queue writes on a job, all from the backend's own clock.
+JOB_TIMESTAMP_FIELDS = ("created_at", "started_at", "finished_at", "locked_at")
+
+
+def latest_job_timestamp(jobs):
+    """The latest time the backend wrote on any of `jobs`, or None if none is readable.
+
+    mcrit's queue stamps its jobs with `datetime.now()`, the backend's local time
+    (`libs/mongoqueue.py`: created_at on enqueue, started_at and locked_at when a worker
+    takes the job, locked_at again on each progress update, finished_at), and the REST
+    API sends them with a "Z" all the same. Measured against this server's clock, a
+    running job's total was off by the backend's UTC offset - negative east of UTC, so
+    the row was hidden. Measured against the backend's own latest stamp instead, the
+    total is a lower bound, short by the time since that stamp, but never off by a
+    time zone.
+    """
+    latest = None
+    for job in jobs:
+        for field in JOB_TIMESTAMP_FIELDS:
+            try:
+                stamp = job_timestamp_as_datetime(getattr(job, field))
+            except KeyError:
+                # a job document written before the field existed
+                continue
+            if stamp is not None and (latest is None or stamp > latest):
+                latest = stamp
+    return latest
+
+
+def dependency_progress(child_jobs):
+    """How far a job waiting on dependencies actually is, or None if that is unknowable.
+
+    `Job.progress` is the parent's own counter, and a parent does not start until its
+    last child is done - so for the whole time the children run it reads 0, which is the
+    other half of what issue #46 calls meaningless. The children each carry a real
+    progress, and the page that shows this has already fetched them, so averaging costs
+    no additional backend call.
+
+    A finished child counts as done whatever its counter says: a worker that finishes
+    without ticking progress to 1.0 would otherwise hold the parent below 100% forever.
+    A child that has been deleted is skipped rather than counted as 0 - it is not
+    "no progress", it is "no longer knowable", and counting it as zero would make the
+    bar go backwards when a dependency is cleaned up.
+    """
+    known = [job for job in (child_jobs or []) if job is not None]
+    if not known:
+        return None
+    total = 0.0
+    for job in known:
+        total += 1.0 if job.finished_at else min(max(job.progress or 0, 0.0), 1.0)
+    return total / len(known)
+
+
+def job_timestamp_as_datetime(value):
+    """One of Job's timestamps as a datetime, or None if it is unreadable.
+
+    Job.created_at / .finished_at normalize the {"$date": ...} the REST API sends into
+    an ISO string, but hand back whatever the queue stored otherwise - a datetime, for
+    an in-process LocalQueue. Both shapes come back at whole-second resolution: the
+    string one has to be, since parsing it drops the sub-second part, and a total of
+    `0:01:29.510000` beside a `0:00:00` duration reads as a different kind of number.
+    """
+    if isinstance(value, datetime):
+        return value.replace(microsecond=0)
+    if isinstance(value, str):
+        try:
+            return datetime.strptime(value[:10] + "-" + value[11:19], JOB_TIMESTAMP_FMT)
+        except ValueError:
+            return None
+    return None
+
+
+@bp.app_template_filter('total_duration')
+def total_duration(job_info, child_jobs=None):
+    """How long a job that waited on dependencies has taken end to end, or None when
+    that is not a number this job can produce.
+
+    A job still waiting on its dependencies is measured up to the latest time the
+    backend wrote on it or on `child_jobs`, the dependencies the page has fetched. That
+    is the state issue #46 is really about - while the children run, the parent has no
+    duration and a progress of 0, so the page a reader watches refresh says nothing
+    at all about how long the work has been going. A page that has not fetched the
+    dependencies gets None for a running job: the parent's own stamps would only give
+    the time between its creation and its children's.
+    """
+    try:
+        if not job_info.all_dependencies:
+            return None
+        created_at = job_timestamp_as_datetime(job_info.created_at)
+        if job_info.finished_at is None:
+            # a failed or terminated job never gets a finished_at, so there is no end
+            # to measure to
+            if job_info.is_failed or job_info.is_terminated or child_jobs is None:
+                return None
+            finished_at = latest_job_timestamp([job_info, *child_jobs])
+        else:
+            finished_at = job_timestamp_as_datetime(job_info.finished_at)
+    except KeyError:
+        # a job document written before one of these fields existed does not carry it
+        return None
+    if created_at is None or finished_at is None:
+        return None
+    if (created_at.tzinfo is None) != (finished_at.tzinfo is None):
+        # one aware, one naive - subtracting them raises, and there is nothing
+        # meaningful to show either way
+        return None
+    duration = finished_at - created_at
+    return duration if duration.total_seconds() >= 0 else None
+
 
 #: Shown on job_corrupted.html. The job document is the backend's, so there is nothing
 #: to do about it here beyond naming it and offering to delete it.
@@ -1805,7 +1977,10 @@ def job_by_id(job_id):
     auto_refresh = parse_integer_query_param(request, "refresh") or 0
     auto_forward = parse_integer_query_param(request, "forward") or 0
 
-    job_info = client.getJobData(job_id)
+    job_info = None
+    if JOB_ID_PATTERN.fullmatch(job_id):
+        job_id = job_id.lower()
+        job_info = with_server_errors(client).getJobData(job_id)
     if auto_refresh and job_info and job_info.is_failed:
         auto_refresh = 0
         suppress_processing_message = True
@@ -1864,19 +2039,26 @@ def job_by_id(job_id):
         samples_by_id.update(get_sample_entries(sample_id for job in described_children for sample_id in job.sample_ids or []))
         families_by_id.update(get_family_entries(job.family_id for job in described_children if job.family_id is not None))
     # only a page that will poll needs it, so a finished job's page never reads it
-    job_state = job_overview_state(job_info) if auto_refresh > 0 and not job_info.finished_at else None
-    return render_template('job_overview.html', families=families_by_id, samples=samples_by_id, job_info=job_info, job_state=job_state, auto_refresh=auto_refresh, child_jobs=child_jobs, missing_children=missing_children)
+    job_state = job_overview_state(job_info, child_jobs if dependencies else None) if auto_refresh > 0 and not job_info.finished_at else None
+    return render_template('job_overview.html', families=families_by_id, samples=samples_by_id, job_info=job_info, job_state=job_state, auto_refresh=auto_refresh, child_jobs=child_jobs, child_progress=dependency_progress(child_jobs), missing_children=missing_children)
 
 
-def job_overview_state(job_info):
+def job_overview_state(job_info, child_jobs=None):
     """What the overview of a running job shows that can still change, read off the job
-    alone - without its sub-jobs or the samples and families they name.
+    and, for a job waiting on sub-jobs, off those sub-jobs - never the samples and
+    families they name.
 
     The overview polls `job_status` for this and reloads once the answer differs from
     what it rendered. A reload fetches every sub-job and every sample they name, so it
     should happen when there is something new to show, not on every tick. See #183.
+
+    A job waiting on sub-jobs does not start until the last of them is done, so its own
+    progress reads 0 while they run, and the overview shows their average instead (#46).
+    `child_jobs` are the sub-jobs the backend still has; with them the state also
+    carries that average and how many it covers, for the page to update in place.
+    Neither is a reload trigger: a sub-job's progress moves on every tick.
     """
-    return {
+    state = {
         "started": job_info.started_at is not None,
         "finished": job_info.finished_at is not None,
         "failed": job_info.is_failed,
@@ -1889,17 +2071,29 @@ def job_overview_state(job_info):
         # not the page.
         "unfinished_sub_jobs": len(getattr(job_info, "_data", {}).get("unfinished_dependencies") or []),
     }
+    if child_jobs is not None:
+        known = [job for job in child_jobs if job is not None]
+        state["dependency_progress"] = dependency_progress(known)
+        state["dependencies"] = len(known)
+    return state
 
 
 @bp.route('/jobs/<job_id>/status')
 @visitor_required
 @mcrit_server_required
 def job_status(job_id):
-    """The job overview's polling endpoint: one getJobData, as JSON."""
-    job_info = get_client().getJobData(job_id)
+    """The job overview's polling endpoint, as JSON: one getJobData, and for an
+    unfinished job waiting on sub-jobs one queue read per JOB_IDS_PER_REQUEST of them -
+    still no samples or families, which are most of what a reload reads."""
+    client = get_client()
+    job_info = client.getJobData(job_id.lower()) if JOB_ID_PATTERN.fullmatch(job_id) else None
     if job_info is None:
         return {"error": "unknown job"}, 404
-    return job_overview_state(job_info)
+    child_jobs = None
+    dependencies = list(dict.fromkeys(getattr(job_info, "all_dependencies", None) or []))
+    if dependencies and not job_info.finished_at:
+        child_jobs = dependency_jobs(client, dependencies)
+    return job_overview_state(job_info, child_jobs)
 
 
 #: job ids per `getQueueData(job_ids=...)` request. The ids travel in the query string,
@@ -1907,6 +2101,15 @@ def job_status(job_id):
 #: a request line of about 6,250 bytes, over gunicorn's default limit_request_line of
 #: 4,094 (mcrit's USE_GUNICORN). 100 keep it at about 2,530.
 JOB_IDS_PER_REQUEST = 100
+
+
+def render_job_in_progress(client, job_info):
+    """The progress page of a job that has not finished. A job with dependencies gets
+    them fetched, since its total is measured up to the latest time the backend wrote
+    on one of them - see `total_duration`."""
+    dependencies = list(dict.fromkeys(job_info.all_dependencies or []))
+    child_jobs = dependency_jobs(client, dependencies) if dependencies else None
+    return render_template("job_in_progress.html", job_info=job_info, child_jobs=child_jobs)
 
 
 def dependency_jobs(client, job_ids):
@@ -1953,8 +2156,8 @@ def delete_job_by_id(job_id):
         if jobs:
             for job in jobs:
                 client.deleteJob(job.job_id)
-    else:
-        client.deleteJob(job_id)
+    elif JOB_ID_PATTERN.fullmatch(job_id):
+        client.deleteJob(job_id.lower())
     return redirect(url_for("data.jobs"))
     
 
@@ -2005,7 +2208,7 @@ def request_filename_info():
         match_baseaddr = re.search(r'"base_addr": (?P<base_addr>\d{1,20})(?!\d)', file_header)
         if match_baseaddr:
             result['base_addr'] = hex(int(match_baseaddr.group('base_addr')))
-    elif 'dump' in filename:
+    elif parseIsDumpFromFilename(filename):
         result['dump'] = True
         base_address, result['bitness'] = parseBaseAddrAndBitnessFromFilename(filename)
         result['base_addr'] = "" if not base_address else hex(base_address)
@@ -2030,6 +2233,13 @@ def submit_or_query():
     return "", 400 # Bad Request
 
 
+#: The shape of the `sha256` an .smda report declares. smda copies that field as it
+#: finds it, and McritClient.getSampleBySha256 puts it into the request path unquoted,
+#: so "../../rebuild_index" asked the backend for an admin-only route instead.
+#: `\Z` rather than `$`, which would also match before a trailing newline.
+SMDA_SHA256 = re.compile(r"^[0-9a-fA-F]{64}\Z")
+
+
 @bp.route('/submit',methods=('GET', 'POST'))
 @contributor_required
 @mcrit_server_required
@@ -2046,23 +2256,44 @@ def submit():
         base_address = None
         form_options = request.form['options']
         is_dump = form_options == "dumped"
-        is_dump_or_smda = form_options in ['dumped', 'smda']
-        if is_dump_or_smda:
-            bitness = int(request.form['bitness'])
-            base_address = int(request.form['base_addr'], 16)
+        # only a memory dump needs these two: an SMDA report carries its own base address
+        # and bitness, and addReport() - where the smda branch below ends - takes neither
+        if is_dump:
+            bitness = parse_bitness_form_param(request)
+            if bitness is None:
+                flash("Please select the bitness of the sample.", category='error')
+                return "", 400 # Bad Request
+            base_address = parse_base_addr_form_param(request)
+            if base_address is None:
+                flash("Please enter the base address of the sample as a hexadecimal number, e.g. 0x400000.", category='error')
+                return "", 400 # Bad Request
 
         binary_content = f.read()
         if form_options == "smda":
-            content_as_dict = json.loads(binary_content)
-            smda_report = SmdaReport.fromDict(content_as_dict)
+            # the file is whatever was dropped on the page, so a body that is not a
+            # readable SMDA report is ordinary user input and has to become a message.
+            # It used to be covered by accident: the base address was demanded first,
+            # and an empty one answered 400 before anything was parsed. That check is
+            # now correctly limited to a dump, so this needs its own.
+            try:
+                smda_report = SmdaReport.fromDict(json.loads(binary_content))
+            except Exception:
+                current_app.logger.warning("data.submit - the uploaded file is not a readable SMDA report")
+                flash('That file could not be read as an SMDA report.', category='error')
+                return "", 400 # Bad Request
             upload_sha256 = smda_report.sha256
+            if not isinstance(upload_sha256, str) or not SMDA_SHA256.match(upload_sha256):
+                flash("The SMDA report does not carry a valid sha256.", category='error')
+                return "", 400 # Bad Request
+            # the corpus holds lowercase hashes and both lookups match exactly, as promote_query does
+            upload_sha256 = smda_report.sha256 = upload_sha256.lower()
         else:
             # check here if it is already part of corpus
             upload_sha256 = hashlib.sha256(binary_content).hexdigest()
         sample_entry = client.getSampleBySha256(upload_sha256)
         if sample_entry is None:
             if form_options == "smda" and smda_report:
-                new_sample_entry, job_id = client.addReport(smda_report)
+                new_sample_entry, job_id = require_result(with_server_errors(client).addReport(smda_report), "the sample for the submitted report")
                 return url_for('explore.sample_by_id', sample_id=new_sample_entry.sample_id), 202 # Accepted
             else:
                 # These three ride in the query string McritClient builds by hand, so
@@ -2071,11 +2302,11 @@ def submit():
                 # have raised a 400 before here. The cost is length: a 255-character
                 # non-ASCII filename encodes to ~2.3 kB of request line, against
                 # gunicorn's 4094-byte default for the whole line.
-                job_id = client.addBinarySample(binary_content,
+                job_id = require_result(with_server_errors(client).addBinarySample(binary_content,
                     filename=quote_backend_query_value(f.filename),
                     family=quote_backend_query_value(family),
                     version=quote_backend_query_value(version),
-                    is_dump=is_dump, base_addr=base_address, bitness=bitness)
+                    is_dump=is_dump, base_addr=base_address, bitness=bitness), "a job for the submitted sample")
                 return url_for('data.job_by_id', job_id=job_id, refresh=3, forward=1), 202 # Accepted
         else:
             flash('Sample was already in database', category='warning')
@@ -2192,7 +2423,7 @@ def query_report_sample_info(client, job_info):
 def promote_query(job_id):
     """Add the file a query was run for to the corpus, without a second upload."""
     client = get_client()
-    job_info = client.getJobData(job_id)
+    job_info = client.getJobData(job_id.lower()) if JOB_ID_PATTERN.fullmatch(job_id) else None
     if job_info is None:
         flash("The given Job ID doesn't exist", category='error')
         return redirect(url_for('data.jobs'))
@@ -2209,7 +2440,11 @@ def promote_query(job_id):
     # corpus is asked about below; what was actually resubmitted is checked against the
     # job descriptor further down instead.
     upload_sha256 = sample_info.get("sha256")
-    upload_sha256 = upload_sha256.lower() if isinstance(upload_sha256, str) else None
+    # an .smda query's report declares this value itself - see SMDA_SHA256
+    if isinstance(upload_sha256, str) and SMDA_SHA256.match(upload_sha256):
+        upload_sha256 = upload_sha256.lower()
+    else:
+        upload_sha256 = None
     if upload_sha256 is None:
         flash('The report of this query does not record which file it was run for, so it cannot be promoted.', category='error')
         return redirect(result_page)
